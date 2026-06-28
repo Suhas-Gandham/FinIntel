@@ -1,0 +1,199 @@
+-- =============================================================
+-- FILE: db/migrations/003_create_triggers.sql
+-- PURPOSE: Create all database triggers
+-- Run AFTER 002_create_indexes.sql
+--
+-- WHAT IS A TRIGGER?
+--   A trigger is a function that Postgres runs AUTOMATICALLY
+--   when a specific event happens (INSERT, UPDATE, DELETE).
+--   Your FastAPI code never calls these — Postgres handles them.
+--   This is the "Engine" part of FinIntel.
+-- =============================================================
+
+
+-- =============================================================
+-- TRIGGER 1: Auto-update account balance
+--
+-- HOW IT WORKS:
+--   When a transaction is INSERTED → add amount to account balance
+--   When a transaction is DELETED  → subtract amount from account balance
+--   When a transaction is UPDATED  → reverse old amount, apply new amount
+--
+-- Example: User spends $50 at Starbucks (amount = -50.00)
+--   → This trigger fires and subtracts $50 from their Checking balance.
+--   FastAPI never writes the balance manually — it just inserts the transaction.
+-- =============================================================
+
+-- Step 1: Create the trigger FUNCTION (the logic)
+CREATE OR REPLACE FUNCTION fn_sync_account_balance()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        -- A new transaction appeared — update the balance
+        UPDATE accounts
+        SET current_balance = current_balance + NEW.amount,
+            updated_at = NOW()
+        WHERE account_id = NEW.account_id;
+
+    ELSIF TG_OP = 'DELETE' THEN
+        -- A transaction was removed — reverse it
+        UPDATE accounts
+        SET current_balance = current_balance - OLD.amount,
+            updated_at = NOW()
+        WHERE account_id = OLD.account_id;
+
+    ELSIF TG_OP = 'UPDATE' THEN
+        -- Amount changed — reverse the old, apply the new
+        -- If the account itself changed, handle both accounts
+        IF OLD.account_id <> NEW.account_id THEN
+            -- Reverse from old account
+            UPDATE accounts
+            SET current_balance = current_balance - OLD.amount,
+                updated_at = NOW()
+            WHERE account_id = OLD.account_id;
+            -- Apply to new account
+            UPDATE accounts
+            SET current_balance = current_balance + NEW.amount,
+                updated_at = NOW()
+            WHERE account_id = NEW.account_id;
+        ELSE
+            -- Same account, just adjust the difference
+            UPDATE accounts
+            SET current_balance = current_balance + (NEW.amount - OLD.amount),
+                updated_at = NOW()
+            WHERE account_id = NEW.account_id;
+        END IF;
+    END IF;
+
+    -- Triggers must return a row value
+    -- For AFTER triggers, the return value is ignored but must not be NULL
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    ELSE
+        RETURN NEW;
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+
+-- Step 2: Attach the function to the transactions table
+CREATE OR REPLACE TRIGGER trg_sync_account_balance
+    AFTER INSERT OR UPDATE OR DELETE ON transactions
+    FOR EACH ROW  -- fires once per affected row (not once per query)
+    EXECUTE FUNCTION fn_sync_account_balance();
+
+
+-- =============================================================
+-- TRIGGER 2: Auto-update budget spent_amount
+--
+-- HOW IT WORKS:
+--   When an expense transaction is inserted, find the matching
+--   budget (same category, same month/year) and increment
+--   the spent_amount. This keeps the budget progress bars
+--   in the frontend accurate without any extra API calls.
+--
+-- Example: User spends $30 on Groceries in January 2025
+--   → Budget row for (Groceries, Jan 2025) has spent_amount += 30
+-- =============================================================
+
+CREATE OR REPLACE FUNCTION fn_sync_budget_spent()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_month SMALLINT;
+    v_year  SMALLINT;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        -- Only track expenses (negative amounts) against budgets
+        IF NEW.amount < 0 AND NEW.category_id IS NOT NULL THEN
+            v_month := EXTRACT(MONTH FROM NEW.transaction_date)::SMALLINT;
+            v_year  := EXTRACT(YEAR  FROM NEW.transaction_date)::SMALLINT;
+
+            -- ABS() converts -30.00 to 30.00 for the spent counter
+            UPDATE budgets
+            SET spent_amount = spent_amount + ABS(NEW.amount),
+                updated_at = NOW()
+            WHERE category_id = NEW.category_id
+              AND month = v_month
+              AND year  = v_year;
+        END IF;
+
+    ELSIF TG_OP = 'DELETE' THEN
+        -- Transaction removed — subtract from budget spent
+        IF OLD.amount < 0 AND OLD.category_id IS NOT NULL THEN
+            v_month := EXTRACT(MONTH FROM OLD.transaction_date)::SMALLINT;
+            v_year  := EXTRACT(YEAR  FROM OLD.transaction_date)::SMALLINT;
+
+            UPDATE budgets
+            SET spent_amount = GREATEST(0, spent_amount - ABS(OLD.amount)),
+                updated_at = NOW()
+            WHERE category_id = OLD.category_id
+              AND month = v_month
+              AND year  = v_year;
+        END IF;
+
+    ELSIF TG_OP = 'UPDATE' THEN
+        -- Handle both old and new values if category or amount changed
+        IF OLD.amount < 0 AND OLD.category_id IS NOT NULL THEN
+            v_month := EXTRACT(MONTH FROM OLD.transaction_date)::SMALLINT;
+            v_year  := EXTRACT(YEAR  FROM OLD.transaction_date)::SMALLINT;
+            UPDATE budgets
+            SET spent_amount = GREATEST(0, spent_amount - ABS(OLD.amount)),
+                updated_at = NOW()
+            WHERE category_id = OLD.category_id
+              AND month = v_month AND year = v_year;
+        END IF;
+
+        IF NEW.amount < 0 AND NEW.category_id IS NOT NULL THEN
+            v_month := EXTRACT(MONTH FROM NEW.transaction_date)::SMALLINT;
+            v_year  := EXTRACT(YEAR  FROM NEW.transaction_date)::SMALLINT;
+            UPDATE budgets
+            SET spent_amount = spent_amount + ABS(NEW.amount),
+                updated_at = NOW()
+            WHERE category_id = NEW.category_id
+              AND month = v_month AND year = v_year;
+        END IF;
+    END IF;
+
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    ELSE
+        RETURN NEW;
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+
+CREATE OR REPLACE TRIGGER trg_sync_budget_spent
+    AFTER INSERT OR UPDATE OR DELETE ON transactions
+    FOR EACH ROW
+    EXECUTE FUNCTION fn_sync_budget_spent();
+
+
+-- =============================================================
+-- TRIGGER 3: Auto-update updated_at timestamps
+-- Any time a row in users, accounts, or budgets is updated,
+-- this trigger automatically sets updated_at = NOW().
+-- =============================================================
+
+CREATE OR REPLACE FUNCTION fn_set_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Apply to users table
+CREATE OR REPLACE TRIGGER trg_users_updated_at
+    BEFORE UPDATE ON users
+    FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+
+-- Apply to accounts table
+CREATE OR REPLACE TRIGGER trg_accounts_updated_at
+    BEFORE UPDATE ON accounts
+    FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+
+-- Apply to budgets table
+CREATE OR REPLACE TRIGGER trg_budgets_updated_at
+    BEFORE UPDATE ON budgets
+    FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();

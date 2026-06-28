@@ -1,0 +1,186 @@
+-- =============================================================
+-- FILE: db/migrations/005_create_views.sql
+-- PURPOSE: Create Views and Materialized Views
+-- Run AFTER 004_create_functions.sql
+--
+-- WHAT IS A VIEW?
+--   A view is a saved SQL query with a name. Instead of writing
+--   a complex 5-table JOIN every time in Python, you query the
+--   view like a regular table: SELECT * FROM vw_monthly_summary
+--
+-- WHAT IS A MATERIALIZED VIEW?
+--   Like a view, but the result is CACHED on disk.
+--   Normal view: re-runs the query every time you SELECT it (slow for complex joins).
+--   Materialized view: result is stored; you call REFRESH to update it.
+--   Perfect for heavy reports like Net Worth that don't need real-time data.
+-- =============================================================
+
+
+-- =============================================================
+-- VIEW 1: vw_monthly_summary
+-- PURPOSE: Total spending per category per month per user.
+-- Used by: Dashboard spending chart, Reports page
+--
+-- This joins: transactions → accounts → categories
+-- and groups by user + category + month + year
+-- =============================================================
+
+CREATE OR REPLACE VIEW vw_monthly_summary AS
+SELECT
+    a.user_id,
+    c.category_name,
+    c.color_hex,
+    EXTRACT(YEAR  FROM t.transaction_date)::INTEGER AS year,
+    EXTRACT(MONTH FROM t.transaction_date)::INTEGER AS month,
+    -- Total amount spent (ABS because expenses are negative)
+    SUM(ABS(t.amount)) FILTER (WHERE t.amount < 0) AS total_spent,
+    -- Total income received this month in this category
+    SUM(t.amount)      FILTER (WHERE t.amount > 0) AS total_income,
+    -- Count of transactions
+    COUNT(*) AS transaction_count
+FROM transactions t
+JOIN accounts   a ON t.account_id   = a.account_id
+JOIN categories c ON t.category_id  = c.category_id
+WHERE t.transaction_type <> 'transfer'  -- Exclude internal transfers
+GROUP BY
+    a.user_id, c.category_name, c.color_hex,
+    EXTRACT(YEAR FROM t.transaction_date),
+    EXTRACT(MONTH FROM t.transaction_date);
+
+
+-- =============================================================
+-- VIEW 2: vw_account_ledger
+-- PURPOSE: Full transaction history per account with running balance.
+-- Demonstrates Window Functions for academic credit.
+-- Used by: Accounts page → click account → see mini-ledger
+--
+-- SUM(...) OVER (...) is a window function — it computes a
+-- running total without collapsing rows (unlike GROUP BY).
+-- =============================================================
+
+CREATE OR REPLACE VIEW vw_account_ledger AS
+SELECT
+    t.transaction_id,
+    t.account_id,
+    a.account_name,
+    a.user_id,
+    c.category_name,
+    t.merchant_name,
+    t.description,
+    t.amount,
+    t.transaction_date,
+    t.transaction_type,
+    t.is_anomaly,
+    -- Running balance: sum of all amounts up to and including this row
+    -- Ordered by date, so this shows what the balance was after each tx
+    SUM(t.amount) OVER (
+        PARTITION BY t.account_id          -- Separate running total per account
+        ORDER BY t.transaction_date, t.created_at  -- Chronological order
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_balance,
+    t.created_at
+FROM transactions t
+JOIN accounts   a ON t.account_id  = a.account_id
+LEFT JOIN categories c ON t.category_id = c.category_id;
+
+
+-- =============================================================
+-- VIEW 3: vw_budget_status
+-- PURPOSE: Current month budget vs. actual spending.
+-- Used by: Budgets page (progress bars)
+-- =============================================================
+
+CREATE OR REPLACE VIEW vw_budget_status AS
+SELECT
+    b.budget_id,
+    b.user_id,
+    b.month,
+    b.year,
+    c.category_name,
+    c.color_hex,
+    b.allocated_amount,
+    b.rollover_amount,
+    -- Effective budget = allocation + whatever rolled over
+    (b.allocated_amount + b.rollover_amount) AS effective_budget,
+    b.spent_amount,
+    -- Remaining = effective budget - what was spent
+    (b.allocated_amount + b.rollover_amount - b.spent_amount) AS remaining,
+    -- Percentage spent (0.0 to 1.0, capped at 1.0 for over-budget)
+    LEAST(
+        1.0,
+        b.spent_amount / NULLIF(b.allocated_amount + b.rollover_amount, 0)
+    ) AS pct_spent,
+    -- Traffic light status for frontend coloring
+    CASE
+        WHEN b.spent_amount >= (b.allocated_amount + b.rollover_amount)
+            THEN 'over_budget'
+        WHEN b.spent_amount >= 0.9 * (b.allocated_amount + b.rollover_amount)
+            THEN 'warning'
+        WHEN b.spent_amount >= 0.7 * (b.allocated_amount + b.rollover_amount)
+            THEN 'caution'
+        ELSE 'on_track'
+    END AS budget_status
+FROM budgets b
+JOIN categories c ON b.category_id = c.category_id;
+
+
+-- =============================================================
+-- VIEW 4: vw_anomalies
+-- PURPOSE: All flagged anomalous transactions with account info.
+-- Used by: Dashboard anomaly panel, Intelligence Hub
+-- =============================================================
+
+CREATE OR REPLACE VIEW vw_anomalies AS
+SELECT
+    t.transaction_id,
+    a.user_id,
+    a.account_name,
+    t.merchant_name,
+    t.amount,
+    t.transaction_date,
+    t.description,
+    c.category_name,
+    t.created_at
+FROM transactions t
+JOIN accounts a ON t.account_id = a.account_id
+LEFT JOIN categories c ON t.category_id = c.category_id
+WHERE t.is_anomaly = TRUE
+ORDER BY t.transaction_date DESC;
+
+
+-- =============================================================
+-- MATERIALIZED VIEW: mat_vw_user_net_worth
+-- PURPOSE: Each user's total net worth (sum of all account balances).
+-- 
+-- WHY MATERIALIZED?
+--   In a real app, a user might have thousands of transactions.
+--   Summing all balances for a dashboard card on every page load
+--   is wasteful. A materialized view caches the result and we
+--   REFRESH it once per hour (or after each transaction via the API).
+--
+-- HOW TO REFRESH:
+--   REFRESH MATERIALIZED VIEW CONCURRENTLY mat_vw_user_net_worth;
+--   (CONCURRENTLY means users can still read while it refreshes)
+-- =============================================================
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS mat_vw_user_net_worth AS
+SELECT
+    u.user_id,
+    u.email,
+    u.full_name,
+    -- Total assets (positive balance accounts)
+    COALESCE(SUM(a.current_balance) FILTER (WHERE a.current_balance > 0), 0) AS total_assets,
+    -- Total liabilities (negative balance accounts, e.g., credit cards)
+    COALESCE(ABS(SUM(a.current_balance) FILTER (WHERE a.current_balance < 0)), 0) AS total_liabilities,
+    -- Net worth = assets - liabilities
+    COALESCE(SUM(a.current_balance), 0) AS net_worth,
+    -- Number of accounts
+    COUNT(a.account_id) AS account_count,
+    NOW() AS last_refreshed_at
+FROM users u
+LEFT JOIN accounts a ON u.user_id = a.user_id
+GROUP BY u.user_id, u.email, u.full_name;
+
+-- Create a unique index on the materialized view so CONCURRENTLY refresh works
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mat_net_worth_user
+    ON mat_vw_user_net_worth (user_id);
